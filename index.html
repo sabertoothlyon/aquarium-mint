@@ -160,7 +160,7 @@ function bendMaterial(mat, style, phase, freq, amp){
     sh.vertexShader = 'uniform float uT,uPhase,uFreq,uAmp;\n' + sh.vertexShader.replace(
       '#include <begin_vertex>', `#include <begin_vertex>
       {
-        float wTail = smoothstep(0.55, -0.95, position.z);
+        float wTail = 1.0 - smoothstep(-0.95, 0.55, position.z); // head +Z, tail -Z; edges must ascend (GLSL UB otherwise)
         float ph = uT * uFreq + uPhase;
         ${style===MODE.fish  ? 'transformed.x += sin(ph + position.z*2.4) * uAmp * wTail;' : ''}
         ${style===MODE.whale ? 'transformed.y += sin(ph + position.z*2.2) * uAmp * wTail;' : ''}
@@ -216,17 +216,22 @@ async function loadSpecies(sp){
       (actions['Swim'] || Object.values(actions)[0]).play();
       mixers.push(mixer);
     } else {
-      inner.traverse(o=>{ if (o.isMesh) o.material = bendMaterial(o.material, MODE[style], phase, freq, amp); });
+      // amp is a fraction of body length: convert to model-local units so the
+      // world-space tail sway is amp*len regardless of species scale
+      const bendAmp = amp * norm * (style==='flap' ? .55 : 1);
+      inner.traverse(o=>{ if (o.isMesh) o.material = bendMaterial(o.material, MODE[style], phase, freq, bendAmp); });
     }
     // recenter models whose origin is not mid-body (rigged files sit on y=0)
     const bb = new THREE.Box3().setFromObject(inner), ctr = bb.getCenter(new THREE.Vector3());
     if (Math.abs(ctr.y) > .15 || Math.abs(ctr.z) > .15) inner.position.sub(ctr);
     obj.scale.setScalar(scale * (0.88 + Math.random()*0.24));
-    const a = { obj, name, fact, speed: speed*(0.8+Math.random()*0.45), yBand, idx:i, counts,
+    const a = { obj, name, fact, style, bank:0, speed: speed*1.25*(0.8+Math.random()*0.45), yBand, idx:i, counts,
       pos:new THREE.Vector3((Math.random()-.5)*44, yBand[0]+Math.random()*(yBand[1]-yBand[0]), (Math.random()-.5)*26),
       vel:new THREE.Vector3(Math.random()-.5,0,Math.random()-.5).normalize(),
       target:new THREE.Vector3(), retarget:0, phase, mixer, actions, clipTimer:14+Math.random()*14, fast:false };
     pickTarget(a); obj.position.copy(a.pos);
+    a.vel.copy(a.target).sub(a.pos).normalize(); // start already headed somewhere
+    obj.lookAt(a.pos.x+a.vel.x, a.pos.y+a.vel.y, a.pos.z+a.vel.z);
     obj.traverse(o=>o.userData.animal = a);
     scene.add(obj); animals.push(a);
   }
@@ -369,10 +374,13 @@ addEventListener('resize', ()=>{
 /* ---- main loop ---- */
 const clock = new THREE.Clock();
 const tmpV = new THREE.Vector3(), tmpQ = new THREE.Quaternion(), up = new THREE.Vector3(0,1,0);
+const tmpM = new THREE.Matrix4(), tmpV2 = new THREE.Vector3(), tmpV3 = new THREE.Vector3(), bankQ = new THREE.Quaternion();
+const ORIGIN = new THREE.Vector3(0,0,0);
+const Z_AXIS = new THREE.Vector3(0,0,1);
 const subHud = document.getElementById('subHud');
 function tick(){
   requestAnimationFrame(tick);
-  const dt = Math.min(clock.getDelta(), .05), t = clock.elapsedTime;
+  const dt = Math.min(clock.getDelta(), .1), t = clock.elapsedTime; // cap only guards tab-switch jumps; exp-lerps stay stable
   bendUniforms.uT.value = t;
   for (const m of mixers) m.update(dt);
   for (const a of animals){
@@ -391,15 +399,27 @@ function tick(){
     a.retarget -= dt;
     if (a.retarget < 0 || a.pos.distanceTo(a.target) < 2.5) pickTarget(a);
     tmpV.copy(a.target).sub(a.pos).normalize();
-    a.vel.lerp(tmpV, Math.min(1, dt*.55)).normalize();
-    a.pos.addScaledVector(a.vel, a.speed*dt);
+    tmpV2.copy(a.vel); // heading before this frame's turn, for bank
+    a.vel.lerp(tmpV, 1-Math.exp(-dt*.7)).normalize();
+    a.pos.addScaledVector(a.vel, a.speed*dt); // forward translation along heading
     a.pos.y += Math.sin(t*1.3 + a.phase)*dt*.12;
     a.obj.position.copy(a.pos);
-    tmpV.copy(a.pos).add(a.vel);
-    const prevQ = a.obj.quaternion.clone();
-    a.obj.lookAt(tmpV);
-    a.obj.quaternion.slerp(prevQ, Math.max(0, 1-dt*2.2)); // smooth turns
-    a.obj.rotateZ(THREE.MathUtils.clamp(-a.vel.x*a.vel.z*1.2, -.4, .4)); // gentle bank
+    // Target orientation built fresh each frame (heading + bank), then slerp
+    // toward it. Never rotate the live quaternion incrementally: the old
+    // rotateZ-after-slerp added up to 0.4 rad of roll EVERY frame, which
+    // accumulated into continuous spinning.
+    const upright = a.style==='pulse' || a.style==='sway'; // jelly/octopus/seahorse stay vertical, yaw only
+    tmpV.copy(a.vel);
+    if (upright){ tmpV.y = 0; if (tmpV.lengthSq()<1e-4) tmpV.set(0,0,1); }
+    tmpV.y = THREE.MathUtils.clamp(tmpV.y, -.85, .85); tmpV.normalize(); // avoid lookAt gimbal vs up
+    tmpM.lookAt(tmpV, ORIGIN, up); // +Z (model head) toward heading
+    tmpQ.setFromRotationMatrix(tmpM);
+    const turnRate = dt>0 ? tmpV3.copy(tmpV2).cross(a.vel).y/dt : 0; // rad/s, + = turning left
+    const bankTarget = upright ? 0 : THREE.MathUtils.clamp(turnRate*.55, -.45, .45);
+    a.bank += (bankTarget-a.bank)*(1-Math.exp(-dt*2.5));
+    bankQ.setFromAxisAngle(Z_AXIS, a.bank);
+    tmpQ.multiply(bankQ);
+    a.obj.quaternion.slerp(tmpQ, 1-Math.exp(-dt*2.6));
   }
   const pp = pGeo.attributes.position;
   for (let i=0;i<P;i++){ let y = pp.getY(i) + dt*.35; if (y>20) y=0; pp.setY(i,y); }
